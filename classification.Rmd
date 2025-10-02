@@ -1,0 +1,1085 @@
+---
+title: "classification"
+author: "Ahmad Khan"
+date: "`r Sys.Date()`"
+output:
+  pdf_document: default
+  html_document: default
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r}
+library(tidymodels)
+library(readr)
+library(dplyr)
+library(stringr)
+library(ggplot2)
+library(corrplot)
+library(ranger)   
+```
+
+
+```{r}
+# Read the training data
+train_df <- read_csv("train_class.csv")
+train_df <- train_df %>% select(-name)
+
+dim(train_df)
+
+head(train_df)
+```
+```{r}
+types <- sapply(train_df, class)
+types
+```
+
+```{r}
+# Which columns are character?
+names(train_df)[sapply(train_df, is.character)]
+
+# Find numeric columns with low cardinality
+n <- nrow(train_df)
+num_cols <- names(train_df)[sapply(train_df, is.numeric)]
+
+uniq_counts <- sapply(train_df[num_cols], function(x) length(unique(x[!is.na(x)])))
+# 10 unique values OR <= 5% of rows
+low_card <- names(uniq_counts)[uniq_counts <= 100 | uniq_counts <= 0.05 * n]
+
+uniq_counts[low_card]  # see counts
+lapply(train_df[low_card], function(x) sort(unique(x)))
+```
+x2013_code is character and moreover ordinal
+
+## Missing value Analysis
+
+```{r}
+na_counts <- colSums(is.na(train_df))
+
+# How many columns have any NA?
+
+sum(na_counts > 0)
+
+sort(na_counts, decreasing = TRUE)
+```
+
+We will deal with the variables that have NAs in recipe
+
+```{r}
+eda_df <- train_df
+eda_df$winner <- factor(eda_df$winner)
+eda_df$x2013_code <- factor(eda_df$x2013_code, levels = 1:6, ordered = TRUE)
+```
+
+## EDA
+
+## 1: Check target variable balance
+
+```{r}
+table(eda_df$winner)
+prop.table(table(eda_df$winner))
+```
+The target variable is imbalanced. We will address this later with:
+
+Stratified resampling (so each CV fold has the same Biden/Trump ratio).
+Class weights in the RF (ranger supports class.weights).
+Resampling techniques (e.g., SMOTE, downsampling majority, upsampling minority).
+Metrics beyond accuracy (AUC, F1, recall for Biden) so we don’t get tricked by high accuracy.
+
+## 2: Feature distributions (histograms / boxplots)
+
+```{r}
+
+ggplot(eda_df, aes(x = total_votes)) +
+  geom_histogram(bins = 100, fill = "steelblue", color = "white") +
+  labs(title = "Distribution of Total Votes")
+
+ggplot(eda_df, aes(x = income_per_cap_2019)) +
+  geom_histogram(bins = 50, fill = "darkgreen", color = "white") +
+  labs(title = "Distribution of Income per Capita 2019")
+
+ggplot(eda_df, aes(y = total_votes)) +
+  geom_boxplot(fill = "orange") +
+  labs(title = "Boxplot of Total Votes")
+
+ggplot(eda_df, aes(y = income_per_cap_2019)) +
+  geom_boxplot(fill = "purple") +
+  labs(title = "Boxplot of Income per Capita 2019")
+
+ggplot(eda_df, aes(x = x0001e)) +
+  geom_histogram(bins = 50, fill = "steelblue", color = "white") +
+  labs(title = "Histogram of Total Population (x0001e)", x = "Total Population", y = "Count of Counties")
+
+ggplot(eda_df, aes(y = x0001e)) +
+  geom_boxplot(fill = "orange") +
+  labs(title = "Boxplot of Total Population (x0001e)", y = "Total Population")
+
+# --- GDP 2019 (as example from gdp_*) ---
+ggplot(eda_df, aes(x = gdp_2019)) +
+  geom_histogram(bins = 50, fill = "darkgreen", color = "white") +
+  labs(title = "Histogram of GDP 2019", x = "GDP 2019", y = "Count of Counties")
+
+ggplot(eda_df, aes(y = gdp_2019)) +
+  geom_boxplot(fill = "purple") +
+  labs(title = "Boxplot of GDP 2019", y = "GDP 2019")
+
+# --- Income per capita 2019 (as example from income_per_cap_*) ---
+ggplot(eda_df, aes(x = income_per_cap_2019)) +
+  geom_histogram(bins = 50, fill = "dodgerblue", color = "white") +
+  labs(title = "Histogram of Income per Capita 2019", x = "Income per Capita 2019", y = "Count of Counties")
+
+ggplot(eda_df, aes(y = income_per_cap_2019)) +
+  geom_boxplot(fill = "red") +
+  labs(title = "Boxplot of Income per Capita 2019", y = "Income per Capita 2019")
+```
+
+Will consider log1p transforms for continuous variables like votes, income, GDP.
+
+Highly skewed variables (population, GDP) -> likely transform (log or bin).
+
+Moderately skewed variables (income per capita) -> monitor; maybe transform, maybe flag/bucket.
+
+
+```{r}
+library(e1071)
+skew_vals <- sapply(eda_df %>% select(where(is.numeric)), skewness, na.rm = TRUE)
+sort(skew_vals, decreasing = TRUE)[1:10]  # top 10 skewed vars
+
+```
+
+We can keep these as is since the large skew can be dealt with by the RF model
+
+## 3: Compare distributions across classes
+
+```{r}
+library(ggplot2)
+
+# Example 1: Total Votes by winner
+ggplot(train_df, aes(x = total_votes, fill = winner)) +
+  geom_histogram(position = "identity", alpha = 0.5, bins = 40) +
+  scale_x_log10() +   # log scale helps with skew
+  labs(title = "Distribution of Total Votes by Winner",
+       x = "Total Votes (log scale)", y = "Count of Counties") +
+  theme_minimal()
+
+# Example 2: Income per Capita 2019 by winner (violin plot)
+ggplot(train_df, aes(x = winner, y = income_per_cap_2019, fill = winner)) +
+  geom_violin(trim = FALSE, alpha = 0.6) +
+  scale_y_log10() +   # again log scale helps
+  labs(title = "Income per Capita (2019) by Winner",
+       x = "Winner", y = "Income per Capita (log scale)") +
+  theme_minimal()
+
+# Example 3: GDP 2019 by winner (boxplot)
+ggplot(train_df, aes(x = winner, y = gdp_2019, fill = winner)) +
+  geom_boxplot(alpha = 0.6) +
+  scale_y_log10() +
+  labs(title = "GDP (2019) by Winner",
+       x = "Winner", y = "GDP (log scale)") +
+  theme_minimal()
+
+```
+
+Just for our own sake to see that the variables clealry separate Biden and Trump
+
+## 4: Correlation analysis (numeric features)
+
+```{r}
+# Get correlation matrix
+num_df <- train_df %>%
+  select(where(is.numeric))
+cor_mat <- cor(num_df, use = "pairwise.complete.obs")
+
+# Find pairs with high correlation between different variables
+high_corr <- which(abs(cor_mat) > 0.9 & abs(cor_mat) < 1, arr.ind = TRUE)
+
+# Make into tibble
+library(tibble)
+library(dplyr)
+
+corr_pairs <- tibble(
+  var1 = rownames(cor_mat)[high_corr[, 1]],
+  var2 = colnames(cor_mat)[high_corr[, 2]],
+  corr = cor_mat[high_corr]
+) %>%
+  filter(var1 < var2) %>%   # ensures unique pairs (no duplicates, no self-pairs)
+  arrange(desc(abs(corr)))
+
+head(corr_pairs, 100)
+
+```
+
+This likely means we have to turn some variables into proportions. We will turn x002e-x0089e and same for the c01 into proportions.
+
+
+```{r}
+# Get correlation matrix
+num_df <- train_df %>%
+  select(where(is.numeric))
+
+cor_mat <- cor(num_df, use = "pairwise.complete.obs")
+
+# Find pairs with high correlation between different variables
+high_corr <- which(abs(cor_mat) > 0.9 & abs(cor_mat) < 1, arr.ind = TRUE)
+
+library(tibble)
+library(dplyr)
+library(stringr)
+
+# Make into tibble and filter out x00* and c01* variables
+corr_pairs <- tibble(
+  var1 = rownames(cor_mat)[high_corr[, 1]],
+  var2 = colnames(cor_mat)[high_corr[, 2]],
+  corr = cor_mat[high_corr]
+) %>%
+  filter(var1 < var2) %>%   # keep unique pairs
+  filter(
+    !str_detect(var1, "^(x00|c01)") & 
+    !str_detect(var2, "^(x00|c01)")
+  ) %>%
+  arrange(desc(abs(corr)))
+
+# Show top 100 pairs (excluding x00* and c01*)
+head(corr_pairs, 100)
+
+```
+
+gdp is highly correlated with itself and so is income_per_cap -> we might need to drop some of them
+
+
+## 5: Outlier detection
+
+```{r}
+library(dplyr)
+
+# Select numeric columns
+num_vars <- eda_df %>% select(where(is.numeric))
+
+# Compute Z-scores and count outliers
+outlier_counts <- num_vars %>%
+  summarise(across(everything(),
+                   ~ sum(abs(scale(.)) > 3, na.rm = TRUE)))
+
+outlier_counts <- tidyr::pivot_longer(outlier_counts, everything(),
+                                      names_to = "variable", values_to = "n_outliers") %>%
+  arrange(desc(n_outliers))
+
+head(outlier_counts, 100)  
+
+```
+
+```{r}
+# Compute Z-scores for all numeric variables
+z_scores <- eda_df %>%
+  select(where(is.numeric)) %>%
+  mutate(across(everything(), ~ as.numeric(scale(.))))
+
+# Preview Z-scores for first few rows
+head(z_scores)
+
+# Example: see top extreme values
+z_scores_long <- z_scores %>%
+  mutate(row = row_number()) %>%
+  tidyr::pivot_longer(-row, names_to = "variable", values_to = "z_score") %>%
+  filter(!is.na(z_score)) %>%
+  arrange(desc(abs(z_score)))
+
+head(z_scores_long, 100)  # top 20 extreme Z-scores
+
+```
+
+total_votes → raw counts, huge spread -> log1p transform.
+
+gdp_2016–2020 → raw scale (trillions in some places, millions in others) -> log1p transform.
+
+income_per_cap_2016–2020 → per-capita values, but still highly skewed ->  log1p transform as well.
+
+```{r}
+# FIRST RECIPE
+rec <- recipe(winner ~ ., data = train_df) %>%
+  step_mutate(winner = factor(winner), skip = TRUE) %>%
+  step_mutate(
+    x2013_code = factor(x2013_code, levels = as.character(1:6), ordered = TRUE),
+    skip = FALSE
+  ) %>%
+  
+  # Mark roles
+  update_role(id, new_role = "id_variable") %>% # never used by model
+  
+  step_indicate_na(starts_with("income_per_cap_"), starts_with("gdp_")) %>%
+  step_impute_median(starts_with("income_per_cap_"), starts_with("gdp_")) %>%
+  
+  step_mutate(
+    across(x0002e:x0089e, ~ ifelse(x0001e > 0, .x / x0001e, NA_real_), 
+           .names = "pct_{col}")
+  ) %>%
+  # Drop the original raw count columns
+  step_rm(x0002e:x0089e)  %>%
+
+  # 18–24 years: denom = c01_001e
+  step_mutate(
+    c01_002_prop = ifelse(c01_001e > 0, c01_002e / c01_001e, NA_real_),
+    c01_003_prop = ifelse(c01_001e > 0, c01_003e / c01_001e, NA_real_),
+    c01_004_prop = ifelse(c01_001e > 0, c01_004e / c01_001e, NA_real_),
+    c01_005_prop = ifelse(c01_001e > 0, c01_005e / c01_001e, NA_real_)
+  ) %>%
+  step_rm(c01_002e, c01_003e, c01_004e, c01_005e) %>%
+
+  # 25+ years: denom = c01_006e
+  step_mutate(
+    c01_007_prop = ifelse(c01_006e > 0, c01_007e / c01_006e, NA_real_),
+    c01_008_prop = ifelse(c01_006e > 0, c01_008e / c01_006e, NA_real_),
+    c01_009_prop = ifelse(c01_006e > 0, c01_009e / c01_006e, NA_real_),
+    c01_010_prop = ifelse(c01_006e > 0, c01_010e / c01_006e, NA_real_),
+    c01_011_prop = ifelse(c01_006e > 0, c01_011e / c01_006e, NA_real_),
+    c01_012_prop = ifelse(c01_006e > 0, c01_012e / c01_006e, NA_real_),
+    c01_013_prop = ifelse(c01_006e > 0, c01_013e / c01_006e, NA_real_),
+    c01_014_prop = ifelse(c01_006e > 0, c01_014e / c01_006e, NA_real_),
+    c01_015_prop = ifelse(c01_006e > 0, c01_015e / c01_006e, NA_real_)
+  ) %>%
+  step_rm(c01_007e, c01_008e, c01_009e, c01_010e, c01_011e, c01_012e, c01_013e, c01_014e, c01_015e ) %>%
+
+  # 25–34 years: denom = c01_016e
+  step_mutate(
+    c01_017_prop = ifelse(c01_016e > 0, c01_017e / c01_016e, NA_real_),
+    c01_018_prop = ifelse(c01_016e > 0, c01_018e / c01_016e, NA_real_)
+  ) %>%
+  step_rm(c01_017e, c01_018e) %>%
+
+  # 35–44 years: denom = c01_019e
+  step_mutate(
+    c01_020_prop = ifelse(c01_019e > 0, c01_020e / c01_019e, NA_real_),
+    c01_021_prop = ifelse(c01_019e > 0, c01_021e / c01_019e, NA_real_)
+  ) %>%
+  step_rm(c01_020e, c01_021e) %>%
+
+  # 45–64 years: denom = c01_022e
+  step_mutate(
+    c01_023_prop = ifelse(c01_022e > 0, c01_023e / c01_022e, NA_real_),
+    c01_024_prop = ifelse(c01_022e > 0, c01_024e / c01_022e, NA_real_)
+  ) %>%
+  step_rm(c01_023e, c01_024e) %>%
+
+  # 65+ years: denom = c01_025e
+  step_mutate(
+    c01_026_prop = ifelse(c01_025e > 0, c01_026e / c01_025e, NA_real_),
+    c01_027_prop = ifelse(c01_025e > 0, c01_027e / c01_025e, NA_real_)
+  ) %>%
+  step_rm(c01_026e, c01_027e) %>%
+  step_log(total_votes, starts_with("gdp_"), starts_with("income_per_cap_"), offset = 1) %>%
+
+  step_zv(all_predictors()) %>%
+  step_nzv(all_predictors()) %>%
+
+  # Finally, remove non-predictors
+  step_rm(has_role("id_variable"))
+
+```
+
+
+```{r}
+# CHECKING THE OUTPUT CLEANED DATA
+# Prep the recipe (learn medians, etc.)
+rec_prep <- prep(rec, training = train_df)
+
+# Apply to your training data
+train_processed <- bake(rec_prep, new_data = train_df)
+
+# Peek at the result
+head(train_processed)
+```
+
+```{r}
+set.seed(123)
+
+# Stratified split to preserve class balance
+split <- initial_split(train_df, prop = 0.8, strata = winner)
+train_data <- training(split)
+test_data  <- testing(split)
+
+# Example: compare distributions for total_votes
+library(ggplot2)
+
+ggplot(bind_rows(
+  train_data %>% mutate(set = "train"),
+  test_data  %>% mutate(set = "test")
+), aes(x = total_votes, fill = set)) +
+  geom_density(alpha = 0.4) +
+  scale_x_log10() +  # log scale since votes are skewed
+  theme_minimal() +
+  labs(title = "Distribution of total_votes in Train vs Test")
+
+```
+
+This shows our model won’t be surprised by very different test data
+
+
+## This recipe accounts for the high correlation between gdp variables and between income_per_cap variables
+
+```{r}
+# SECOND RECIPE
+rec2 <- recipe(winner ~ ., data = train_df) %>%
+  step_mutate(winner = factor(winner), skip = TRUE) %>%
+  step_mutate(
+    x2013_code = factor(x2013_code, levels = as.character(1:6), ordered = TRUE),
+    skip = FALSE
+  ) %>%
+  # Mark roles
+  update_role(id, new_role = "id_variable") %>% # never used by model
+  
+  step_indicate_na(starts_with("income_per_cap_"), starts_with("gdp_")) %>%
+  step_impute_median(starts_with("income_per_cap_"), starts_with("gdp_")) %>%
+  
+  step_mutate(
+    across(x0002e:x0089e, ~ ifelse(x0001e > 0, .x / x0001e, NA_real_), 
+           .names = "pct_{col}")
+  ) %>%
+  # Drop the original raw count columns
+  step_rm(x0002e:x0089e)  %>%
+
+  # 18–24 years: denom = c01_001e
+  step_mutate(
+    c01_002_prop = ifelse(c01_001e > 0, c01_002e / c01_001e, NA_real_),
+    c01_003_prop = ifelse(c01_001e > 0, c01_003e / c01_001e, NA_real_),
+    c01_004_prop = ifelse(c01_001e > 0, c01_004e / c01_001e, NA_real_),
+    c01_005_prop = ifelse(c01_001e > 0, c01_005e / c01_001e, NA_real_)
+  ) %>%
+  step_rm(c01_002e, c01_003e, c01_004e, c01_005e) %>%
+
+  # 25+ years: denom = c01_006e
+  step_mutate(
+    c01_007_prop = ifelse(c01_006e > 0, c01_007e / c01_006e, NA_real_),
+    c01_008_prop = ifelse(c01_006e > 0, c01_008e / c01_006e, NA_real_),
+    c01_009_prop = ifelse(c01_006e > 0, c01_009e / c01_006e, NA_real_),
+    c01_010_prop = ifelse(c01_006e > 0, c01_010e / c01_006e, NA_real_),
+    c01_011_prop = ifelse(c01_006e > 0, c01_011e / c01_006e, NA_real_),
+    c01_012_prop = ifelse(c01_006e > 0, c01_012e / c01_006e, NA_real_),
+    c01_013_prop = ifelse(c01_006e > 0, c01_013e / c01_006e, NA_real_),
+    c01_014_prop = ifelse(c01_006e > 0, c01_014e / c01_006e, NA_real_),
+    c01_015_prop = ifelse(c01_006e > 0, c01_015e / c01_006e, NA_real_)
+  ) %>%
+  step_rm(c01_007e, c01_008e, c01_009e, c01_010e, c01_011e, c01_012e, c01_013e, c01_014e, c01_015e ) %>%
+
+  # 25–34 years: denom = c01_016e
+  step_mutate(
+    c01_017_prop = ifelse(c01_016e > 0, c01_017e / c01_016e, NA_real_),
+    c01_018_prop = ifelse(c01_016e > 0, c01_018e / c01_016e, NA_real_)
+  ) %>%
+  step_rm(c01_017e, c01_018e) %>%
+
+  # 35–44 years: denom = c01_019e
+  step_mutate(
+    c01_020_prop = ifelse(c01_019e > 0, c01_020e / c01_019e, NA_real_),
+    c01_021_prop = ifelse(c01_019e > 0, c01_021e / c01_019e, NA_real_)
+  ) %>%
+  step_rm(c01_020e, c01_021e) %>%
+
+  # 45–64 years: denom = c01_022e
+  step_mutate(
+    c01_023_prop = ifelse(c01_022e > 0, c01_023e / c01_022e, NA_real_),
+    c01_024_prop = ifelse(c01_022e > 0, c01_024e / c01_022e, NA_real_)
+  ) %>%
+  step_rm(c01_023e, c01_024e) %>%
+
+  # 65+ years: denom = c01_025e
+  step_mutate(
+    c01_026_prop = ifelse(c01_025e > 0, c01_026e / c01_025e, NA_real_),
+    c01_027_prop = ifelse(c01_025e > 0, c01_027e / c01_025e, NA_real_)
+  ) %>%
+  step_rm(c01_026e, c01_027e) %>%
+  
+  step_mutate(
+    gdp_growth_log = log1p(gdp_2020) - log1p(gdp_2016),
+    income_growth_log = log1p(income_per_cap_2020) - log1p(income_per_cap_2016)
+  ) %>%
+  # Drop older years after deriving growth
+  step_rm(gdp_2016, gdp_2017, gdp_2018, gdp_2019,
+          income_per_cap_2016, income_per_cap_2017, income_per_cap_2018, income_per_cap_2019) %>%
+
+  # Log-transform skewed level features (kept latest only)
+  step_log(total_votes, gdp_2020, income_per_cap_2020, offset = 1) %>%
+
+  step_zv(all_predictors()) %>%
+  step_nzv(all_predictors()) %>%
+
+  # Finally, remove non-predictors
+  step_rm(has_role("id_variable"))
+```
+
+
+```{r}
+eda_code_dist <- train_df %>%
+  count(x2013_code) %>%
+  mutate(prop = n / sum(n))
+
+eda_code_dist
+```
+
+```{r}
+# CROSS VAL ON FIRST RECIPE WITH V = 5
+set.seed(101)
+
+# Choose which recipe to tune
+# If you named it differently, replace `rec_growth` here:
+rec_current <- rec
+
+# Stratified v-fold CV on winner
+folds <- vfold_cv(train_df, v = 5, strata = winner)
+
+# Random Forest model spec: tune mtry & min_n; fix trees high
+rf_mod <- rand_forest(
+  mtry  = tune(),
+  min_n = tune(),
+  trees = 1000
+) %>%
+  set_engine("ranger", importance = "impurity") %>%  # or "permutation"
+  set_mode("classification")
+
+# Workflow: recipe + model
+rf_wflow <- workflow() %>%
+  add_recipe(rec_current) %>%
+  add_model(rf_mod)
+
+# Define a sensible search space for mtry/min_n
+# Get number of predictors after the recipe (for mtry upper bound)
+p <- rec_current %>%
+  prep() %>%
+  juice() %>%
+  select(-winner) %>%
+  ncol()
+
+# Ranges: mtry from ~sqrt(p)/2 to ~2*sqrt(p), clipped to [1, p]
+mtry_lower <- max(1L, floor(sqrt(p) / 2))
+mtry_upper <- min(p, 2L * ceiling(sqrt(p)))
+
+rf_params <- parameters(
+  finalize(mtry(), tibble::tibble(.preds = rep(NA, p))),  # dummy finalize
+  min_n()
+) %>%
+  update(
+    mtry  = mtry(c(mtry_lower, mtry_upper)),
+    min_n = min_n(c(2L, 50L))   # typical useful range
+  )
+
+# Random grid of 20 combos
+rf_grid <- grid_random(rf_params, size = 20)
+
+# Metrics to track
+rf_metrics <- metric_set(roc_auc, accuracy, bal_accuracy)
+
+# Run the tuning with stratified CV
+rf_tuned <- tune_grid(
+  rf_wflow,
+  resamples = folds,
+  grid = rf_grid,
+  metrics = rf_metrics,
+  control = control_grid(save_pred = FALSE, verbose = TRUE)
+)
+
+# Inspect results & pick best hyperparameters
+collect_metrics(rf_tuned) %>%
+  arrange(desc(mean)) %>%
+  print(n = 15)
+
+best_auc <- select_best(rf_tuned, metric = "roc_auc")
+best_auc
+
+# See the full best workflow with hyperparameters filled in:
+rf_final_wflow <- finalize_workflow(rf_wflow, best_auc)
+rf_final_wflow
+
+# Fit final model on all training data with best hyperparameters
+rf_final_fit <- fit(rf_final_wflow, data = train_df)
+
+# Now rf_final_fit is your production model:
+# - Use it to predict on Kaggle test set (after baking the same recipe).
+# Example:
+# test_prepped <- bake(prep(rec_current), new_data = test_df)
+# preds <- predict(rf_final_fit, new_data = test_df, type = "prob")
+# final_labels <- predict(rf_final_fit, new_data = test_df, type = "class")
+```
+
+```{r}
+# TRAINING FINAL MODEL ON BEST HYPERPARAMETERS FROM THE PREVIOUS SEARCH
+
+set.seed(101)
+
+train_df <- read_csv("train_class.csv", show_col_types = FALSE)
+test_df  <- read_csv("test_class.csv",  show_col_types = FALSE)
+
+# If your recipe is named differently, change this line:
+rec_current <- rec
+
+# final RF spec with tuned hyperparameters 
+rf_final_spec <- rand_forest(
+  mtry  = 17,
+  min_n = 6,
+  trees = 1000
+) %>%
+  set_engine("ranger", seed = 101, num.threads = 1) %>%
+  set_mode("classification")
+
+# Workflow: recipe + final model
+rf_final_wflow <- workflow() %>%
+  add_recipe(rec_current) %>%
+  add_model(rf_final_spec)
+
+# Fit final model on all training data
+rf_final_fit <- fit(rf_final_wflow, data = train_df)
+
+# Predict on the test set
+# Class labels (most Kaggle comps want this)
+pred_class <- predict(rf_final_fit, new_data = test_df, type = "class")
+
+submission <- test_df %>%
+  dplyr::select(id) %>%                                   
+  dplyr::bind_cols(winner = as.character(pred_class$.pred_class))
+
+readr::write_csv(submission, "rand_for1.csv")
+message("Wrote rand_for1.csv with label predictions.")
+
+```
+
+```{r}
+# CHECKING OUTPUT DATA FOR SECOND RECIPE
+# Prep the recipe (learn medians, etc.)
+rec_prep2 <- prep(rec2, training = train_df)
+
+# Apply to your training data
+train_processed2 <- bake(rec_prep2, new_data = train_df)
+
+# Peek at the result
+head(train_processed2)
+```
+
+```{r}
+# CROSS VAL ON SECOND RECIPE WITH V = 5
+set.seed(101)
+
+# Choose which recipe to tune
+# If you named it differently, replace `rec_growth` here:
+rec_current <- rec2
+
+# Stratified v-fold CV on winner
+folds <- vfold_cv(train_df, v = 5, strata = winner)
+
+# Random Forest model spec: tune mtry & min_n; fix trees high
+rf_mod <- rand_forest(
+  mtry  = tune(),
+  min_n = tune(),
+  trees = 1000
+) %>%
+  set_engine("ranger", importance = "impurity") %>%  # or "permutation"
+  set_mode("classification")
+
+# Workflow: recipe + model
+rf_wflow <- workflow() %>%
+  add_recipe(rec_current) %>%
+  add_model(rf_mod)
+
+# Define a sensible search space for mtry/min_n
+# Get number of predictors after the recipe (for mtry upper bound)
+p <- rec_current %>%
+  prep() %>%
+  juice() %>%
+  select(-winner) %>%
+  ncol()
+
+# Ranges: mtry from ~sqrt(p)/2 to ~2*sqrt(p), clipped to [1, p]
+mtry_lower <- max(1L, floor(sqrt(p) / 2))
+mtry_upper <- min(p, 2L * ceiling(sqrt(p)))
+
+rf_params <- parameters(
+  finalize(mtry(), tibble::tibble(.preds = rep(NA, p))),  # dummy finalize
+  min_n()
+) %>%
+  update(
+    mtry  = mtry(c(mtry_lower, mtry_upper)),
+    min_n = min_n(c(2L, 50L))   # typical useful range
+  )
+
+# Random grid of 20 combos
+rf_grid <- grid_random(rf_params, size = 20)
+
+# Metrics to track
+rf_metrics <- metric_set(roc_auc, accuracy, bal_accuracy)
+
+# Run the tuning with stratified CV
+rf_tuned <- tune_grid(
+  rf_wflow,
+  resamples = folds,
+  grid = rf_grid,
+  metrics = rf_metrics,
+  control = control_grid(save_pred = FALSE, verbose = TRUE)
+)
+
+# Inspect results & pick best hyperparameters
+collect_metrics(rf_tuned) %>%
+  arrange(desc(mean)) %>%
+  print(n = 15)
+
+best_auc <- select_best(rf_tuned, metric = "roc_auc")
+best_auc
+
+# See the full best workflow with hyperparameters filled in:
+rf_final_wflow <- finalize_workflow(rf_wflow, best_auc)
+rf_final_wflow
+
+# Fit final model on all training data with best hyperparameters
+rf_final_fit <- fit(rf_final_wflow, data = train_df)
+
+# Now rf_final_fit is your production model:
+# - Use it to predict on Kaggle test set (after baking the same recipe).
+# Example:
+# test_prepped <- bake(prep(rec_current), new_data = test_df)
+# preds <- predict(rf_final_fit, new_data = test_df, type = "prob")
+# final_labels <- predict(rf_final_fit, new_data = test_df, type = "class")
+```
+
+```{r}
+# CROSS VAL ON FIRST RECIPE WITH V = 10
+set.seed(101)
+
+# Use your existing recipe
+rec_current <- rec
+
+# 10-fold stratified CV
+folds_v10 <- vfold_cv(train_df, v = 10, strata = winner)
+
+# Tunable RF; keep trees high
+rf_mod_v10 <- rand_forest(
+  mtry  = tune(),
+  min_n = tune(),
+  trees = 1000
+) %>%
+  set_engine("ranger", num.threads = 1, seed = 101) %>%  # deterministic
+  set_mode("classification")
+
+rf_wflow_v10 <- workflow() %>%
+  add_recipe(rec_current) %>%
+  add_model(rf_mod_v10)
+
+# Get number of predictors after recipe (bounds mtry sensibly)
+rec_prep <- prep(rec_current, training = train_df, retain = TRUE)
+p <- ncol(juice(rec_prep)) - 1L  # minus outcome
+
+# Center search around your v=5 best: mtry=17, min_n=6
+mtry_center <- 17L
+minn_center <-  6L
+
+mtry_low  <- max(1L, floor(mtry_center * 0.7))
+mtry_high <- min(p,  ceiling(mtry_center * 1.3))
+minn_low  <- max(1L, minn_center - 5L)
+minn_high <- minn_center + 5L
+
+param_set_narrow <- parameters(
+  finalize(mtry(), juice(rec_prep)),  # ensures upper bound <= p
+  min_n()
+) %>%
+  update(
+    mtry  = mtry(c(mtry_low,  mtry_high)),
+    min_n = min_n(c(minn_low, minn_high))
+  )
+
+# Grid near the center
+set.seed(101)
+grid_narrow <- grid_max_entropy(param_set_narrow, size = 30)
+
+# Metrics like before
+rf_metrics <- metric_set(roc_auc, accuracy, bal_accuracy)
+
+# Tune with v=10
+ctrl <- control_grid(save_pred = FALSE, verbose = TRUE)
+set.seed(101)
+rf_tuned_v10 <- tune_grid(
+  rf_wflow_v10,
+  resamples = folds_v10,
+  grid = grid_narrow,
+  metrics = rf_metrics,
+  control  = ctrl
+)
+
+# Show results (means across folds), best at top
+collect_metrics(rf_tuned_v10) %>%
+  arrange(desc(mean)) %>%
+  print(n = 30)
+
+# If you want just ROC AUC table, sorted:
+collect_metrics(rf_tuned_v10) %>%
+  dplyr::filter(.metric == "roc_auc") %>%
+  arrange(desc(mean)) %>%
+  print(n = 15)
+```
+
+```{r}
+# CROSS VAL ON SECOND RECIPE WITH V = 10
+set.seed(101)
+
+# Use your existing recipe
+rec_current <- rec2
+
+# 10-fold stratified CV
+folds_v10 <- vfold_cv(train_df, v = 10, strata = winner)
+
+# Tunable RF; keep trees high
+rf_mod_v10 <- rand_forest(
+  mtry  = tune(),
+  min_n = tune(),
+  trees = 1000
+) %>%
+  set_engine("ranger", num.threads = 1, seed = 101) %>%  # deterministic
+  set_mode("classification")
+
+rf_wflow_v10 <- workflow() %>%
+  add_recipe(rec_current) %>%
+  add_model(rf_mod_v10)
+
+# Get number of predictors after recipe (bounds mtry sensibly)
+rec_prep <- prep(rec_current, training = train_df, retain = TRUE)
+p <- ncol(juice(rec_prep)) - 1L  # minus outcome
+
+# Center search around your v=5 best: mtry=17, min_n=6
+mtry_center <- 17L
+minn_center <-  6L
+
+mtry_low  <- max(1L, floor(mtry_center * 0.7))
+mtry_high <- min(p,  ceiling(mtry_center * 1.3))
+minn_low  <- max(1L, minn_center - 5L)
+minn_high <- minn_center + 5L
+
+param_set_narrow <- parameters(
+  finalize(mtry(), juice(rec_prep)),  # ensures upper bound <= p
+  min_n()
+) %>%
+  update(
+    mtry  = mtry(c(mtry_low,  mtry_high)),
+    min_n = min_n(c(minn_low, minn_high))
+  )
+
+# Grid near the center
+set.seed(101)
+grid_narrow <- grid_max_entropy(param_set_narrow, size = 30)
+
+# Metrics like before
+rf_metrics <- metric_set(roc_auc, accuracy, bal_accuracy)
+
+# Tune with v=10
+ctrl <- control_grid(save_pred = FALSE, verbose = TRUE)
+set.seed(101)
+rf_tuned_v10 <- tune_grid(
+  rf_wflow_v10,
+  resamples = folds_v10,
+  grid = grid_narrow,
+  metrics = rf_metrics,
+  control  = ctrl
+)
+
+# Show results (means across folds), best at top
+collect_metrics(rf_tuned_v10) %>%
+  arrange(desc(mean)) %>%
+  print(n = 30)
+
+# If you want just ROC AUC table, sorted:
+collect_metrics(rf_tuned_v10) %>%
+  dplyr::filter(.metric == "roc_auc") %>%
+  arrange(desc(mean)) %>%
+  print(n = 15)
+```
+
+```{r}
+# TRAINING FINAL MODEL ON BEST HYPERPARAMETERS FOR SECOND RECIPE FROM PREVIOUS SEARCH (v= 10) - SECOND RECIPE
+set.seed(101)
+
+train_df <- read_csv("train_class.csv", show_col_types = FALSE)
+test_df  <- read_csv("test_class.csv",  show_col_types = FALSE)
+
+# If your recipe is named differently, change this line:
+rec_current <- rec2
+
+# final RF spec with tuned hyperparameters 
+rf_final_spec <- rand_forest(
+  mtry  = 23,
+  min_n = 1,
+  trees = 1000
+) %>%
+  set_engine("ranger", seed = 101, num.threads = 1) %>%
+  set_mode("classification")
+
+# Workflow: recipe + final model
+rf_final_wflow <- workflow() %>%
+  add_recipe(rec_current) %>%
+  add_model(rf_final_spec)
+
+# Fit final model on all training data
+rf_final_fit <- fit(rf_final_wflow, data = train_df)
+
+# Predict on the test set
+# Class labels (most Kaggle comps want this)
+pred_class <- predict(rf_final_fit, new_data = test_df, type = "class")
+
+submission <- test_df %>%
+  dplyr::select(id) %>%                                   
+  dplyr::bind_cols(winner = as.character(pred_class$.pred_class))
+
+readr::write_csv(submission, "rand_for2.csv")
+message("Wrote rand_for2.csv with label predictions.")
+```
+
+```{r}
+# TRAINING FINAL MODEL ON BEST HYPERPARAMETERS (v = 10) - FIRST RECIPE
+set.seed(101)
+
+train_df <- read_csv("train_class.csv", show_col_types = FALSE)
+test_df  <- read_csv("test_class.csv",  show_col_types = FALSE)
+
+# If your recipe is named differently, change this line:
+rec_current <- rec
+
+# final RF spec with tuned hyperparameters 
+rf_final_spec <- rand_forest(
+  mtry  = 19,
+  min_n = 5,
+  trees = 1000
+) %>%
+  set_engine("ranger", seed = 101, num.threads = 1) %>%
+  set_mode("classification")
+
+# Workflow: recipe + final model
+rf_final_wflow <- workflow() %>%
+  add_recipe(rec_current) %>%
+  add_model(rf_final_spec)
+
+# Fit final model on all training data
+rf_final_fit <- fit(rf_final_wflow, data = train_df)
+
+# Predict on the test set
+# Class labels (most Kaggle comps want this)
+pred_class <- predict(rf_final_fit, new_data = test_df, type = "class")
+
+submission <- test_df %>%
+  dplyr::select(id) %>%                                   
+  dplyr::bind_cols(winner = as.character(pred_class$.pred_class))
+
+readr::write_csv(submission, "rand_for3.csv")
+message("Wrote rand_for3.csv with label predictions.")
+```
+
+```{r}
+# TRAINING FINAL MODEL ON BEST HYPERPARAMETERS (v = 5) - SECOND RECIPE
+set.seed(101)
+
+train_df <- read_csv("train_class.csv", show_col_types = FALSE)
+test_df  <- read_csv("test_class.csv",  show_col_types = FALSE)
+
+# If your recipe is named differently, change this line:
+rec_current <- rec2
+
+# final RF spec with tuned hyperparameters 
+rf_final_spec <- rand_forest(
+  mtry  = 17,
+  min_n = 6,
+  trees = 1000
+) %>%
+  set_engine("ranger", seed = 101, num.threads = 1) %>%
+  set_mode("classification")
+
+# Workflow: recipe + final model
+rf_final_wflow <- workflow() %>%
+  add_recipe(rec_current) %>%
+  add_model(rf_final_spec)
+
+# Fit final model on all training data
+rf_final_fit <- fit(rf_final_wflow, data = train_df)
+
+# Predict on the test set
+# Class labels (most Kaggle comps want this)
+pred_class <- predict(rf_final_fit, new_data = test_df, type = "class")
+
+submission <- test_df %>%
+  dplyr::select(id) %>%                                   
+  dplyr::bind_cols(winner = as.character(pred_class$.pred_class))
+
+readr::write_csv(submission, "rand_for4.csv")
+message("Wrote rand_for4.csv with label predictions.")
+```
+
+```{r}
+# XGBOOST, NOT VERY GOOD RESULTS LOL
+set.seed(101)
+
+# 1) Make an XGB-specific recipe: start from your existing `rec`,
+#    then encode x2013_code numerically for XGBoost.
+rec_xgb <- rec %>%
+  step_integer(x2013_code, zero_based = TRUE)   # ordinal → integer [0..5]
+
+# Optional: if you had other categorical predictors, you could do:
+# rec_xgb <- rec %>% step_dummy(all_nominal_predictors())  # one-hot
+# (But you only have x2013_code as categorical.)
+
+# 2) Rebuild the workflow using rec_xgb
+xgb_wflow <- workflow() %>%
+  add_recipe(rec_xgb) %>%
+  add_model(
+    boost_tree(
+      trees          = 800,
+      learn_rate     = tune(),
+      tree_depth     = tune(),
+      min_n          = tune(),        # maps to min_child_weight
+      loss_reduction = tune(),        # gamma
+      sample_size    = tune()
+    ) %>%
+      set_engine(
+        "xgboost",
+        nthread = 1,
+        scale_pos_weight = {
+          pos_n <- sum(train_df$winner == "Biden")
+          neg_n <- sum(train_df$winner == "Trump")
+          neg_n / pos_n
+        }
+      ) %>%
+      set_mode("classification")
+  )
+
+# 3) Keep your 10-fold CV
+set.seed(101)
+folds_xgb <- vfold_cv(train_df, v = 10, strata = winner)
+
+# 4) Parameter ranges (note: subsample in (0,1], not 0)
+param_set <- parameters(
+  learn_rate(range = c(0.01, 0.3)),
+  tree_depth(range = c(2L, 8L)),
+  min_n(range = c(1L, 30L)),
+  loss_reduction(range = c(0, 5)),
+  sample_size = sample_prop(range = c(0.5, 1.0))   
+)
+
+set.seed(2026)
+xgb_grid <- grid_max_entropy(param_set, size = 30)
+
+xgb_metrics <- metric_set(roc_auc, accuracy, bal_accuracy)
+
+ctrl <- control_grid(save_pred = FALSE, verbose = TRUE)
+
+set.seed(2027)
+xgb_tuned <- tune_grid(
+  xgb_wflow,
+  resamples = folds_xgb,
+  grid      = xgb_grid,
+  metrics   = xgb_metrics,
+  control   = ctrl
+)
+
+# Results
+collect_metrics(xgb_tuned) %>%
+  arrange(desc(mean)) %>%
+  print(n = 30)
+
+collect_metrics(xgb_tuned) %>%
+  dplyr::filter(.metric == "roc_auc") %>%
+  arrange(desc(mean)) %>%
+  print(n = 15)
+```
+
+
